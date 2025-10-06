@@ -1,0 +1,21 @@
+[package]
+name = "dice-ledger"
+version = "0.1.0"
+edition = "2021"
+description = "A terminal dice roller for tabletop games that logs every roll and reports statistics on how fair your luck has been"
+license = "MIT"
+readme = "README.md"
+
+[lib]
+name = "dice_ledger"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dice-ledger"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
