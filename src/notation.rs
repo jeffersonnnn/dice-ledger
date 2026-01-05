@@ -1,67 +1,45 @@
 //! Parsing of common tabletop dice notation.
 //!
-//! Supported forms (case-insensitive, whitespace ignored):
+//! Supported grammar (case-insensitive, whitespace ignored):
 //!
-//! - `d20`, `3d6`, `d%` (percentile, same as `d100`)
-//! - `1d20+5`, `2d8-1`, `1d20+5-2` (modifiers are summed)
-//! - `4d6kh3` / `4d6k3` (keep highest N), `2d20kl1` (keep lowest N)
-//! - `3d6!` (exploding dice: roll again whenever a die shows its max)
+//! ```text
+//! [count] d <sides> [!] [kh N | kl N | k N] [(+|-) modifier]
+//! ```
 //!
-//! Suffixes may be combined, e.g. `4d6!kh3+2`.
+//! Examples: `d20`, `3d6`, `4d6kh3`, `2d20kl1+5`, `3d6!-2`.
 
 use std::fmt;
-use std::str::FromStr;
 
-/// Maximum number of dice allowed in a single expression.
+/// Upper bound on the number of dice in a single expression.
 pub const MAX_DICE: u32 = 1_000;
-/// Maximum number of sides allowed on a single die.
-pub const MAX_SIDES: u32 = 1_000_000;
+/// Upper bound on the number of sides a die may have.
+pub const MAX_SIDES: u32 = 10_000;
 
 /// Which dice to keep after rolling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
+    All,
     Highest(u32),
     Lowest(u32),
 }
 
-impl Keep {
-    pub fn amount(&self) -> u32 {
-        match *self {
-            Keep::Highest(n) | Keep::Lowest(n) => n,
-        }
-    }
-}
-
-/// A parsed dice expression such as `4d6kh3+2`.
+/// A fully parsed dice expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiceExpr {
     pub count: u32,
     pub sides: u32,
-    pub keep: Option<Keep>,
+    pub keep: Keep,
     pub explode: bool,
-    pub modifier: i64,
+    pub modifier: i32,
 }
 
 impl DiceExpr {
-    /// Parse a dice expression from a string.
-    pub fn parse(input: &str) -> Result<Self, ParseError> {
-        Parser::new(input).parse()
-    }
-
-    /// Number of dice that contribute to the total after keep rules.
+    /// Number of dice that contribute to the total.
     pub fn kept_count(&self) -> u32 {
         match self.keep {
-            Some(k) => k.amount(),
-            None => self.count,
+            Keep::All => self.count,
+            Keep::Highest(n) | Keep::Lowest(n) => n,
         }
-    }
-}
-
-impl FromStr for DiceExpr {
-    type Err = ParseError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        DiceExpr::parse(s)
     }
 }
 
@@ -72,14 +50,14 @@ impl fmt::Display for DiceExpr {
             write!(f, "!")?;
         }
         match self.keep {
-            Some(Keep::Highest(n)) => write!(f, "kh{}", n)?,
-            Some(Keep::Lowest(n)) => write!(f, "kl{}", n)?,
-            None => {}
+            Keep::All => {}
+            Keep::Highest(n) => write!(f, "kh{}", n)?,
+            Keep::Lowest(n) => write!(f, "kl{}", n)?,
         }
         if self.modifier > 0 {
             write!(f, "+{}", self.modifier)?;
         } else if self.modifier < 0 {
-            write!(f, "-{}", self.modifier.unsigned_abs())?;
+            write!(f, "{}", self.modifier)?;
         }
         Ok(())
     }
@@ -89,261 +67,258 @@ impl fmt::Display for DiceExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     Empty,
-    UnexpectedChar { found: char, pos: usize, expected: &'static str },
-    UnexpectedEnd { expected: &'static str },
-    NumberTooLarge,
-    InvalidCount(u32),
-    InvalidSides(u32),
-    InvalidKeep { keep: u32, count: u32 },
-    DuplicateSuffix(&'static str),
-    ExplodeOnSingleSide,
+    MissingD,
+    InvalidCount(String),
+    InvalidSides(String),
+    InvalidKeep(String),
+    InvalidModifier(String),
+    KeepExceedsCount { keep: u32, count: u32 },
+    ExplodeOnD1,
+    TrailingInput(String),
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParseError::Empty => write!(f, "empty dice expression"),
-            ParseError::UnexpectedChar { found, pos, expected } => {
-                write!(f, "unexpected '{}' at position {}, expected {}", found, pos, expected)
+            ParseError::MissingD => write!(f, "expected 'd' followed by number of sides"),
+            ParseError::InvalidCount(s) => {
+                write!(f, "invalid dice count '{}' (must be 1..={})", s, MAX_DICE)
             }
-            ParseError::UnexpectedEnd { expected } => {
-                write!(f, "unexpected end of expression, expected {}", expected)
+            ParseError::InvalidSides(s) => {
+                write!(f, "invalid number of sides '{}' (must be 1..={})", s, MAX_SIDES)
             }
-            ParseError::NumberTooLarge => write!(f, "number is too large"),
-            ParseError::InvalidCount(n) => {
-                write!(f, "dice count must be between 1 and {}, got {}", MAX_DICE, n)
+            ParseError::InvalidKeep(s) => write!(f, "invalid keep amount '{}'", s),
+            ParseError::InvalidModifier(s) => write!(f, "invalid modifier '{}'", s),
+            ParseError::KeepExceedsCount { keep, count } => write!(
+                f,
+                "cannot keep {} dice when only {} are rolled",
+                keep, count
+            ),
+            ParseError::ExplodeOnD1 => {
+                write!(f, "exploding a 1-sided die would never terminate")
             }
-            ParseError::InvalidSides(n) => {
-                write!(f, "die sides must be between 1 and {}, got {}", MAX_SIDES, n)
-            }
-            ParseError::InvalidKeep { keep, count } => {
-                write!(f, "cannot keep {} dice out of {}", keep, count)
-            }
-            ParseError::DuplicateSuffix(s) => write!(f, "suffix '{}' given more than once", s),
-            ParseError::ExplodeOnSingleSide => {
-                write!(f, "a one-sided die cannot explode (it would never stop)")
-            }
+            ParseError::TrailingInput(s) => write!(f, "unexpected trailing input '{}'", s),
         }
     }
 }
 
 impl std::error::Error for ParseError {}
 
-struct Parser {
-    chars: Vec<char>,
-    pos: usize,
+struct Cursor<'a> {
+    rest: &'a str,
 }
 
-impl Parser {
-    fn new(input: &str) -> Self {
-        let chars = input
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        Parser { chars, pos: 0 }
+impl<'a> Cursor<'a> {
+    fn new(input: &'a str) -> Self {
+        Cursor { rest: input }
+    }
+
+    fn take_digits(&mut self) -> Option<&'a str> {
+        let end = self
+            .rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(self.rest.len());
+        if end == 0 {
+            return None;
+        }
+        let (digits, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        Some(digits)
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        if self.rest.starts_with(c) {
+            self.rest = &self.rest[c.len_utf8()..];
+            true
+        } else {
+            false
+        }
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
+        self.rest.chars().next()
     }
 
-    fn advance(&mut self) {
-        self.pos += 1;
+    fn remaining(&self) -> &'a str {
+        self.rest
+    }
+}
+
+/// Parse a dice expression such as `4d6kh3+2`.
+pub fn parse(input: &str) -> Result<DiceExpr, ParseError> {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    if cleaned.is_empty() {
+        return Err(ParseError::Empty);
     }
 
-    fn error_here(&self, expected: &'static str) -> ParseError {
-        match self.peek() {
-            Some(found) => ParseError::UnexpectedChar { found, pos: self.pos, expected },
-            None => ParseError::UnexpectedEnd { expected },
+    let mut cur = Cursor::new(&cleaned);
+
+    // A missing count (e.g. "d20") means a single die.
+    let count = match cur.take_digits() {
+        Some(digits) => {
+            let n: u32 = digits
+                .parse()
+                .map_err(|_| ParseError::InvalidCount(digits.to_string()))?;
+            if n == 0 || n > MAX_DICE {
+                return Err(ParseError::InvalidCount(digits.to_string()));
+            }
+            n
         }
+        None => 1,
+    };
+
+    if !cur.eat('d') {
+        return Err(ParseError::MissingD);
     }
 
-    /// Consume a run of ASCII digits. Returns `Ok(None)` if no digits are present.
-    fn number(&mut self) -> Result<Option<u32>, ParseError> {
-        let mut value: Option<u32> = None;
-        while let Some(c) = self.peek() {
-            let digit = match c.to_digit(10) {
-                Some(d) => d,
-                None => break,
-            };
-            let current = value.unwrap_or(0);
-            value = Some(
-                current
-                    .checked_mul(10)
-                    .and_then(|v| v.checked_add(digit))
-                    .ok_or(ParseError::NumberTooLarge)?,
-            );
-            self.advance();
-        }
-        Ok(value)
+    let sides_digits = cur
+        .take_digits()
+        .ok_or_else(|| ParseError::InvalidSides(cur.remaining().to_string()))?;
+    let sides: u32 = sides_digits
+        .parse()
+        .map_err(|_| ParseError::InvalidSides(sides_digits.to_string()))?;
+    if sides == 0 || sides > MAX_SIDES {
+        return Err(ParseError::InvalidSides(sides_digits.to_string()));
     }
 
-    fn required_number(&mut self, expected: &'static str) -> Result<u32, ParseError> {
-        match self.number()? {
-            Some(n) => Ok(n),
-            None => Err(self.error_here(expected)),
-        }
+    let explode = cur.eat('!');
+    if explode && sides == 1 {
+        return Err(ParseError::ExplodeOnD1);
     }
 
-    fn parse(mut self) -> Result<DiceExpr, ParseError> {
-        if self.chars.is_empty() {
-            return Err(ParseError::Empty);
-        }
-
-        let count = self.number()?.unwrap_or(1);
-
-        if self.peek() != Some('d') {
-            return Err(self.error_here("'d'"));
-        }
-        self.advance();
-
-        let sides = if self.peek() == Some('%') {
-            self.advance();
-            100
+    let keep = if cur.eat('k') {
+        let lowest = if cur.eat('l') {
+            true
         } else {
-            self.required_number("number of sides")?
+            // "kh" and bare "k" both mean keep-highest.
+            cur.eat('h');
+            false
         };
+        let digits = cur
+            .take_digits()
+            .ok_or_else(|| ParseError::InvalidKeep(cur.remaining().to_string()))?;
+        let n: u32 = digits
+            .parse()
+            .map_err(|_| ParseError::InvalidKeep(digits.to_string()))?;
+        if n == 0 {
+            return Err(ParseError::InvalidKeep(digits.to_string()));
+        }
+        if n > count {
+            return Err(ParseError::KeepExceedsCount { keep: n, count });
+        }
+        if lowest {
+            Keep::Lowest(n)
+        } else {
+            Keep::Highest(n)
+        }
+    } else {
+        Keep::All
+    };
 
-        let mut keep: Option<Keep> = None;
-        let mut explode = false;
-        let mut modifier: i64 = 0;
-
-        while let Some(c) = self.peek() {
-            match c {
-                '!' => {
-                    if explode {
-                        return Err(ParseError::DuplicateSuffix("!"));
-                    }
-                    explode = true;
-                    self.advance();
-                }
-                'k' => {
-                    if keep.is_some() {
-                        return Err(ParseError::DuplicateSuffix("k"));
-                    }
-                    self.advance();
-                    let lowest = match self.peek() {
-                        Some('h') => {
-                            self.advance();
-                            false
-                        }
-                        Some('l') => {
-                            self.advance();
-                            true
-                        }
-                        _ => false,
-                    };
-                    let n = self.required_number("number of dice to keep")?;
-                    keep = Some(if lowest { Keep::Lowest(n) } else { Keep::Highest(n) });
-                }
-                '+' | '-' => {
-                    let negative = c == '-';
-                    self.advance();
-                    let n = i64::from(self.required_number("modifier value")?);
-                    let delta = if negative { -n } else { n };
-                    modifier = modifier
-                        .checked_add(delta)
-                        .ok_or(ParseError::NumberTooLarge)?;
-                }
-                _ => return Err(self.error_here("'!', 'k', '+', or '-'")),
+    let modifier = match cur.peek() {
+        Some(sign @ ('+' | '-')) => {
+            cur.eat(sign);
+            let digits = cur
+                .take_digits()
+                .ok_or_else(|| ParseError::InvalidModifier(format!("{}{}", sign, cur.remaining())))?;
+            let value: i32 = digits
+                .parse()
+                .map_err(|_| ParseError::InvalidModifier(format!("{}{}", sign, digits)))?;
+            if sign == '-' {
+                -value
+            } else {
+                value
             }
         }
+        _ => 0,
+    };
 
-        if count == 0 || count > MAX_DICE {
-            return Err(ParseError::InvalidCount(count));
-        }
-        if sides == 0 || sides > MAX_SIDES {
-            return Err(ParseError::InvalidSides(sides));
-        }
-        if explode && sides == 1 {
-            return Err(ParseError::ExplodeOnSingleSide);
-        }
-        if let Some(k) = keep {
-            let n = k.amount();
-            if n == 0 || n > count {
-                return Err(ParseError::InvalidKeep { keep: n, count });
-            }
-        }
-
-        Ok(DiceExpr { count, sides, keep, explode, modifier })
+    if !cur.remaining().is_empty() {
+        return Err(ParseError::TrailingInput(cur.remaining().to_string()));
     }
+
+    Ok(DiceExpr {
+        count,
+        sides,
+        keep,
+        explode,
+        modifier,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn p(s: &str) -> DiceExpr {
-        DiceExpr::parse(s).unwrap_or_else(|e| panic!("failed to parse {:?}: {}", s, e))
+    #[test]
+    fn implicit_count_defaults_to_one() {
+        let e = parse("d20").unwrap();
+        assert_eq!(e.count, 1);
+        assert_eq!(e.sides, 20);
     }
 
     #[test]
-    fn parses_simple_dice() {
-        let e = p("3d6");
-        assert_eq!(e.count, 3);
-        assert_eq!(e.sides, 6);
-        assert_eq!(e.keep, None);
-        assert!(!e.explode);
-        assert_eq!(e.modifier, 0);
+    fn negative_modifier_is_parsed() {
+        let e = parse("2d8-3").unwrap();
+        assert_eq!(e.modifier, -3);
     }
 
     #[test]
-    fn count_defaults_to_one() {
-        assert_eq!(p("d20").count, 1);
+    fn positive_modifier_and_whitespace() {
+        let e = parse(" 1D20 + 5 ").unwrap();
+        assert_eq!(e.modifier, 5);
+        assert_eq!(e.sides, 20);
     }
 
     #[test]
-    fn percentile_is_d100() {
-        assert_eq!(p("d%").sides, 100);
+    fn keep_highest_and_lowest() {
+        assert_eq!(parse("4d6kh3").unwrap().keep, Keep::Highest(3));
+        assert_eq!(parse("4d6k3").unwrap().keep, Keep::Highest(3));
+        assert_eq!(parse("2d20kl1").unwrap().keep, Keep::Lowest(1));
     }
 
     #[test]
-    fn parses_modifiers() {
-        assert_eq!(p("1d20+5").modifier, 5);
-        assert_eq!(p("2d8-1").modifier, -1);
-        assert_eq!(p("1d20+5-2").modifier, 3);
+    fn keep_more_than_rolled_is_rejected() {
+        assert_eq!(
+            parse("2d6kh3"),
+            Err(ParseError::KeepExceedsCount { keep: 3, count: 2 })
+        );
     }
 
     #[test]
-    fn parses_keep_rules() {
-        assert_eq!(p("4d6kh3").keep, Some(Keep::Highest(3)));
-        assert_eq!(p("4d6k3").keep, Some(Keep::Highest(3)));
-        assert_eq!(p("2d20kl1").keep, Some(Keep::Lowest(1)));
-        assert_eq!(p("4d6kh3").kept_count(), 3);
+    fn keep_zero_is_rejected() {
+        assert!(matches!(parse("3d6kh0"), Err(ParseError::InvalidKeep(_))));
     }
 
     #[test]
-    fn parses_exploding_and_combinations() {
-        let e = p(" 4D6!KH3 + 2 ");
-        assert!(e.explode);
-        assert_eq!(e.keep, Some(Keep::Highest(3)));
-        assert_eq!(e.modifier, 2);
+    fn exploding_d1_is_rejected() {
+        assert_eq!(parse("3d1!"), Err(ParseError::ExplodeOnD1));
+    }
+
+    #[test]
+    fn zero_dice_or_sides_rejected() {
+        assert!(matches!(parse("0d6"), Err(ParseError::InvalidCount(_))));
+        assert!(matches!(parse("3d0"), Err(ParseError::InvalidSides(_))));
+    }
+
+    #[test]
+    fn trailing_garbage_rejected() {
+        assert!(matches!(parse("3d6x"), Err(ParseError::TrailingInput(_))));
+        assert!(matches!(parse("3d6+"), Err(ParseError::InvalidModifier(_))));
     }
 
     #[test]
     fn display_round_trips() {
-        for s in ["3d6", "1d20+5", "2d8-1", "4d6kh3", "2d20kl1", "3d6!", "4d6!kh3+2"] {
-            let e = p(s);
+        for s in ["1d20", "4d6kh3", "3d6!-2", "2d20kl1+5"] {
+            let e = parse(s).unwrap();
             assert_eq!(e.to_string(), s);
-            assert_eq!(p(&e.to_string()), e);
+            assert_eq!(parse(&e.to_string()).unwrap(), e);
         }
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        assert_eq!(DiceExpr::parse(""), Err(ParseError::Empty));
-        assert_eq!(DiceExpr::parse("0d6"), Err(ParseError::InvalidCount(0)));
-        assert_eq!(DiceExpr::parse("1d0"), Err(ParseError::InvalidSides(0)));
-        assert_eq!(
-            DiceExpr::parse("2d6kh3"),
-            Err(ParseError::InvalidKeep { keep: 3, count: 2 })
-        );
-        assert_eq!(DiceExpr::parse("1d1!"), Err(ParseError::ExplodeOnSingleSide));
-        assert_eq!(DiceExpr::parse("3d6!!"), Err(ParseError::DuplicateSuffix("!")));
-        assert!(matches!(DiceExpr::parse("3x6"), Err(ParseError::UnexpectedChar { .. })));
-        assert!(matches!(DiceExpr::parse("3d"), Err(ParseError::UnexpectedEnd { .. })));
-        assert!(matches!(DiceExpr::parse("1d20+"), Err(ParseError::UnexpectedEnd { .. })));
-        assert_eq!(DiceExpr::parse("1d99999999999"), Err(ParseError::NumberTooLarge));
     }
 }
