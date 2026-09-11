@@ -1,46 +1,73 @@
-//! Luck score: how far a session's rolls drift from what fair dice predict.
+//! Luck scoring.
 //!
-//! Every recorded die contributes its face value to an observed total and
-//! its theoretical mean to an expected total. Because each die is uniform on
-//! `1..=sides`, its variance is `(sides^2 - 1) / 12`. Summing those
-//! variances lets us express the session's deviation as a z-score, which is
-//! comparable across sessions that mix different die sizes.
+//! The luck score is a z-score that compares the total of every die rolled in
+//! a session against the total you would expect from fair dice. Each die's
+//! variance is accumulated, so a session mixing d4s and d20s is weighted
+//! correctly.
+//!
+//! A score near zero means your dice behaved as expected. Positive scores mean
+//! you rolled higher than expected, and negative scores mean lower.
 
 use std::fmt;
 
-use super::{expected_mean, expected_variance};
+/// Values smaller than this are shown as zero so the output never shows `-0.00`.
+const DISPLAY_EPSILON: f64 = 0.005;
 
-/// A coarse, human-friendly description of a luck z-score.
+/// Returns the expected mean and variance of a single fair die with `sides` faces.
+///
+/// Returns `None` for a zero-sided die, which cannot be rolled.
+pub fn die_moments(sides: u32) -> Option<(f64, f64)> {
+    if sides == 0 {
+        return None;
+    }
+    let s = f64::from(sides);
+    let mean = (s + 1.0) / 2.0;
+    let variance = (s * s - 1.0) / 12.0;
+    Some((mean, variance))
+}
+
+/// A human-readable summary of how lucky a session has been.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
+    /// Not enough information to judge.
+    Unknown,
+    /// Two or more standard errors below expectation.
     Cursed,
+    /// Between one and two standard errors below expectation.
     Unlucky,
-    Average,
+    /// Within one standard error of expectation.
+    Typical,
+    /// Between one and two standard errors above expectation.
     Lucky,
+    /// Two or more standard errors above expectation.
     Blessed,
 }
 
 impl Verdict {
-    /// Buckets a z-score into a verdict using one and two standard deviations.
-    pub fn from_z(z: f64) -> Self {
-        if z <= -2.0 {
+    /// Classifies a z-score into a verdict.
+    pub fn from_score(score: f64) -> Self {
+        if !score.is_finite() {
+            Verdict::Unknown
+        } else if score <= -2.0 {
             Verdict::Cursed
-        } else if z <= -1.0 {
+        } else if score <= -1.0 {
             Verdict::Unlucky
-        } else if z < 1.0 {
-            Verdict::Average
-        } else if z < 2.0 {
+        } else if score < 1.0 {
+            Verdict::Typical
+        } else if score < 2.0 {
             Verdict::Lucky
         } else {
             Verdict::Blessed
         }
     }
 
+    /// Short lowercase label suitable for terminal output.
     pub fn label(self) -> &'static str {
         match self {
+            Verdict::Unknown => "unknown",
             Verdict::Cursed => "cursed",
             Verdict::Unlucky => "unlucky",
-            Verdict::Average => "about average",
+            Verdict::Typical => "typical",
             Verdict::Lucky => "lucky",
             Verdict::Blessed => "blessed",
         }
@@ -53,104 +80,85 @@ impl fmt::Display for Verdict {
     }
 }
 
-/// Running accumulator for a session's luck.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct LuckScore {
-    dice: u64,
-    observed_total: f64,
-    expected_total: f64,
-    variance_total: f64,
+/// Accumulates individual die results and reports a luck score.
+#[derive(Debug, Clone, Default)]
+pub struct LuckTracker {
+    samples: usize,
+    observed_sum: f64,
+    expected_sum: f64,
+    variance_sum: f64,
 }
 
-impl LuckScore {
+impl LuckTracker {
+    /// Creates an empty tracker.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Builds a score from `(sides, face)` pairs.
-    pub fn from_faces<I>(faces: I) -> Self
-    where
-        I: IntoIterator<Item = (u32, u32)>,
-    {
-        let mut score = Self::new();
-        for (sides, face) in faces {
-            score.record(sides, face);
-        }
-        score
+    /// Records a single die result. Zero-sided dice are ignored.
+    pub fn record_die(&mut self, sides: u32, face: u32) {
+        let Some((mean, variance)) = die_moments(sides) else {
+            return;
+        };
+        self.samples += 1;
+        self.observed_sum += f64::from(face);
+        self.expected_sum += mean;
+        self.variance_sum += variance;
     }
 
-    /// Records a single die result. Returns `false` (and ignores the value)
-    /// if the face is not a legal result for a die with `sides` faces.
-    pub fn record(&mut self, sides: u32, face: u32) -> bool {
-        if sides == 0 || face == 0 || face > sides {
-            return false;
-        }
-        self.dice += 1;
-        self.observed_total += f64::from(face);
-        self.expected_total += expected_mean(sides);
-        self.variance_total += expected_variance(sides);
-        true
+    /// Number of dice recorded so far.
+    pub fn samples(&self) -> usize {
+        self.samples
     }
 
-    /// Folds another accumulator into this one, e.g. to combine labels.
-    pub fn merge(&mut self, other: &LuckScore) {
-        self.dice += other.dice;
-        self.observed_total += other.observed_total;
-        self.expected_total += other.expected_total;
-        self.variance_total += other.variance_total;
-    }
-
-    pub fn dice(&self) -> u64 {
-        self.dice
-    }
-
-    pub fn observed_mean(&self) -> Option<f64> {
-        (self.dice > 0).then(|| self.observed_total / self.dice as f64)
-    }
-
-    pub fn expected_mean(&self) -> Option<f64> {
-        (self.dice > 0).then(|| self.expected_total / self.dice as f64)
-    }
-
-    /// Raw difference between observed and expected pip totals.
+    /// Difference between the observed total and the expected total.
     pub fn deviation(&self) -> f64 {
-        self.observed_total - self.expected_total
+        self.observed_sum - self.expected_sum
     }
 
-    /// Standardised deviation. `None` when there is no variance to measure
-    /// against (no dice yet, or only single-sided dice).
-    pub fn z_score(&self) -> Option<f64> {
-        if self.variance_total <= 0.0 {
+    /// Mean deviation per die, or `None` if nothing has been rolled.
+    pub fn deviation_per_die(&self) -> Option<f64> {
+        if self.samples == 0 {
+            None
+        } else {
+            Some(self.deviation() / self.samples as f64)
+        }
+    }
+
+    /// The luck score as a z-score.
+    ///
+    /// Returns `None` when no dice have been recorded or when every die had a
+    /// single face (zero variance), since no meaningful score exists.
+    pub fn score(&self) -> Option<f64> {
+        if self.samples == 0 || self.variance_sum <= 0.0 {
             return None;
         }
-        Some(self.deviation() / self.variance_total.sqrt())
+        let z = self.deviation() / self.variance_sum.sqrt();
+        Some(if z.abs() < DISPLAY_EPSILON { 0.0 } else { z })
     }
 
-    /// The z-score mapped onto -100..=100, saturating at three sigma.
-    pub fn score(&self) -> Option<i32> {
-        self.z_score()
-            .map(|z| ((z.clamp(-3.0, 3.0) / 3.0) * 100.0).round() as i32)
-    }
-
-    pub fn verdict(&self) -> Option<Verdict> {
-        self.z_score().map(Verdict::from_z)
+    /// Human-readable verdict for the current score.
+    pub fn verdict(&self) -> Verdict {
+        self.score().map_or(Verdict::Unknown, Verdict::from_score)
     }
 }
 
-impl fmt::Display for LuckScore {
+impl fmt::Display for LuckTracker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (
-            self.score(),
-            self.verdict(),
-            self.observed_mean(),
-            self.expected_mean(),
-        ) {
-            (Some(score), Some(verdict), Some(obs), Some(exp)) => write!(
-                f,
-                "luck {:+} ({}) - avg {:.2} vs expected {:.2} over {} dice",
-                score, verdict, obs, exp, self.dice
-            ),
-            _ => f.write_str("luck: not enough rolls to judge"),
+        match self.score() {
+            None if self.samples == 0 => write!(f, "luck: n/a (no dice rolled yet)"),
+            None => write!(f, "luck: n/a (only fixed-value dice rolled)"),
+            Some(z) => {
+                let noun = if self.samples == 1 { "die" } else { "dice" };
+                write!(
+                    f,
+                    "luck: {:+.2}σ ({}) over {} {}",
+                    z,
+                    self.verdict(),
+                    self.samples,
+                    noun
+                )
+            }
         }
     }
 }
@@ -160,58 +168,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_session_has_no_score() {
-        let luck = LuckScore::new();
-        assert_eq!(luck.z_score(), None);
-        assert_eq!(luck.verdict(), None);
-        assert_eq!(luck.to_string(), "luck: not enough rolls to judge");
+    fn moments_of_d6() {
+        let (mean, var) = die_moments(6).unwrap();
+        assert!((mean - 3.5).abs() < 1e-9);
+        assert!((var - 35.0 / 12.0).abs() < 1e-9);
     }
 
     #[test]
-    fn balanced_rolls_are_average() {
-        let luck = LuckScore::from_faces([(6, 1), (6, 6), (6, 2), (6, 5), (6, 3), (6, 4)]);
-        assert_eq!(luck.dice(), 6);
-        assert!(luck.deviation().abs() < 1e-9);
-        assert_eq!(luck.score(), Some(0));
-        assert_eq!(luck.verdict(), Some(Verdict::Average));
+    fn zero_sided_die_has_no_moments() {
+        assert!(die_moments(0).is_none());
     }
 
     #[test]
-    fn streak_of_maximums_is_blessed() {
-        let luck = LuckScore::from_faces(std::iter::repeat((20, 20)).take(10));
-        assert_eq!(luck.verdict(), Some(Verdict::Blessed));
-        assert_eq!(luck.score(), Some(100));
+    fn empty_tracker_has_no_score() {
+        let t = LuckTracker::new();
+        assert_eq!(t.score(), None);
+        assert_eq!(t.verdict(), Verdict::Unknown);
+        assert_eq!(t.to_string(), "luck: n/a (no dice rolled yet)");
     }
 
     #[test]
-    fn streak_of_ones_is_cursed() {
-        let luck = LuckScore::from_faces(std::iter::repeat((20, 1)).take(10));
-        assert_eq!(luck.verdict(), Some(Verdict::Cursed));
-        assert_eq!(luck.score(), Some(-100));
+    fn d1_only_has_no_score() {
+        let mut t = LuckTracker::new();
+        t.record_die(1, 1);
+        assert_eq!(t.samples(), 1);
+        assert_eq!(t.score(), None);
+        assert_eq!(t.to_string(), "luck: n/a (only fixed-value dice rolled)");
     }
 
     #[test]
-    fn rejects_impossible_faces() {
-        let mut luck = LuckScore::new();
-        assert!(!luck.record(6, 7));
-        assert!(!luck.record(6, 0));
-        assert!(!luck.record(0, 1));
-        assert_eq!(luck.dice(), 0);
+    fn perfectly_average_session_is_typical() {
+        let mut t = LuckTracker::new();
+        for face in 1..=6 {
+            t.record_die(6, face);
+        }
+        assert_eq!(t.score(), Some(0.0));
+        assert_eq!(t.verdict(), Verdict::Typical);
+        assert!(t.to_string().starts_with("luck: +0.00σ (typical)"));
     }
 
     #[test]
-    fn single_sided_dice_have_no_variance() {
-        let luck = LuckScore::from_faces([(1, 1), (1, 1)]);
-        assert_eq!(luck.dice(), 2);
-        assert_eq!(luck.z_score(), None);
+    fn many_max_rolls_are_blessed() {
+        let mut t = LuckTracker::new();
+        for _ in 0..10 {
+            t.record_die(20, 20);
+        }
+        assert_eq!(t.verdict(), Verdict::Blessed);
     }
 
     #[test]
-    fn merge_combines_sessions() {
-        let mut a = LuckScore::from_faces([(6, 6)]);
-        let b = LuckScore::from_faces([(6, 1)]);
-        a.merge(&b);
-        assert_eq!(a.dice(), 2);
-        assert_eq!(a.verdict(), Some(Verdict::Average));
+    fn many_min_rolls_are_cursed() {
+        let mut t = LuckTracker::new();
+        for _ in 0..10 {
+            t.record_die(20, 1);
+        }
+        assert_eq!(t.verdict(), Verdict::Cursed);
+        assert!(t.to_string().contains("cursed"));
+    }
+
+    #[test]
+    fn singular_die_wording() {
+        let mut t = LuckTracker::new();
+        t.record_die(20, 11);
+        assert!(t.to_string().ends_with("over 1 die"));
+    }
+
+    #[test]
+    fn verdict_thresholds() {
+        assert_eq!(Verdict::from_score(-2.5), Verdict::Cursed);
+        assert_eq!(Verdict::from_score(-1.5), Verdict::Unlucky);
+        assert_eq!(Verdict::from_score(0.3), Verdict::Typical);
+        assert_eq!(Verdict::from_score(1.5), Verdict::Lucky);
+        assert_eq!(Verdict::from_score(3.0), Verdict::Blessed);
+        assert_eq!(Verdict::from_score(f64::NAN), Verdict::Unknown);
     }
 }
